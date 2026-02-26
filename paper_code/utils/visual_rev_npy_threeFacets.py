@@ -25,7 +25,7 @@ CONFIG = {
     'src_root': r"D:\多尺度岩心数据集\LDM_Data\Raw_NPY\w192_s64",  # npy文件所在目录
     
     # 【关键修改】在这里指定文件名模式
-    'file_pattern': "6-6-22*.npy"  
+    'file_pattern': "6-6-24*.npy"  
 }
 
 #%%
