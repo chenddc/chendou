@@ -6,7 +6,7 @@ import torch
 
 CONFIG = {
     # ------------------ 实验配置 ------------------
-    "experiment_name": "stage07_patch_ldm_v6",
+    "experiment_name": "stage07_patch_ldm_v7.3_dualadagn",
     "note": "基于因果滑窗的 Patch 级潜空间扩散，强化孔隙率一致性损失，调整采样策略和训练超参",
     "device": "cuda" if torch.cuda.is_available() else "cpu",
 
@@ -44,14 +44,14 @@ CONFIG = {
     "use_global_phi_channel": True,
 
     # 上下文与遍历策略
-    "context_mode": "causal",  # causal | wavefront | full
+    "context_mode": "wavefront",  # causal | wavefront | full
     "order": "ijk",
     "train_random_order": True,
     "train_random_direction": True,
     "train_direction": "+++",
 
     # 目标 patch 采样策略
-    "anchor_sampling_mode": "porosity_balanced",  # uniform | low_context_boost | porosity_balanced
+    "anchor_sampling_mode": "low_context_boost",  # uniform | low_context_boost | porosity_balanced
     "anchor_boost_power": 1.0,
     "anchor_boost_min_weight": 0.05,
     "anchor_porosity_semantic": "pore",  # "pore" | "rock_rate"
@@ -66,6 +66,7 @@ CONFIG = {
     "base_channels": 128,
     "channel_mults": (1, 2, 4),
     "use_attention": (False, True, True),
+    "conditioning_mode": "dual_adagn",  # additive | dual_adagn
     "timesteps": 1000,
 
     # ------------------ 训练配置 ------------------
@@ -130,15 +131,15 @@ CONFIG = {
     "eval_use_ema": False,
 
     # ------------------ 推理配置 ------------------
-    "ddim_steps": 300,
+    "ddim_steps": 200,
     "seed": 6666,
-    "infer_random_order": True,
-    "infer_random_direction": True,
+    "infer_random_order": False,
+    "infer_random_direction": False,
     "infer_direction": "+++",
     "infer_max_patch_batch": 16,
     "infer_use_ema": True,
-    "ckpt_path": r"E:\chendou\paper_code\stage07_latent_ldm_code\exp_results\stage07_patch_ldm_v6\models\unet_epoch_30.pth",
-    "phi_map_path": r"D:\多尺度岩心数据集\LDM_Data\Phi_Maps_NPY\w192_s64\6-6-22_Global_Consistency_z3008_y128_x384.npy",
+    "ckpt_path": r"E:\chendou\paper_code\stage07_latent_ldm_code\exp_results\stage07_patch_ldm_v7.2_dualadagn\models\unet_epoch_20.pth",
+    "phi_map_path": r"D:\多尺度岩心数据集\LDM_Data\Phi_Maps_NPY\w192_s64\6-6-21_Global_Consistency_z1024_y512_x448.npy",
     "output_latent_path": "generated_latent.npy",
     "output_unscaled": True,
 }

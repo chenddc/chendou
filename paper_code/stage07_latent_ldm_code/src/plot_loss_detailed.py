@@ -103,6 +103,7 @@ def main():
         data,
         ["Loss", "DiffTarget", "X0Target", "StatsTarget"],
         # ["Loss", "DiffTarget", "StatsTarget"],
+        # ["Loss", "DiffTarget"],
         smooth=args.smooth,
         logy=args.logy,
         title="Core Loss Terms",

@@ -206,15 +206,27 @@ def _seeded_randn_like(x: torch.Tensor, seed):
     return torch.randn(x.shape, device=x.device, dtype=x.dtype, generator=gen)
 
 
+def _resolve_conditioning_mode_from_ckpt(ckpt_obj) -> str:
+    mode = str(CONFIG.get("conditioning_mode", "additive")).lower().strip()
+    if isinstance(ckpt_obj, dict) and "conditioning_mode" in ckpt_obj:
+        mode = str(ckpt_obj.get("conditioning_mode", mode)).lower().strip()
+    if mode not in ("additive", "dual_adagn"):
+        print(f"[warn] unknown conditioning_mode={mode}, fallback to additive")
+        mode = "additive"
+    return mode
+
+
 def load_model(ckpt_path: str, device: torch.device):
+    ckpt = _safe_torch_load(ckpt_path, map_location=device)
+    conditioning_mode = _resolve_conditioning_mode_from_ckpt(ckpt)
     model = ConditionalLatentUNet(
         in_channels=_resolve_in_channels(),
         out_channels=CONFIG["out_channels"],
         base_channels=CONFIG["base_channels"],
         channel_mults=CONFIG["channel_mults"],
         use_attention=CONFIG["use_attention"],
+        conditioning_mode=conditioning_mode,
     ).to(device)
-    ckpt = _safe_torch_load(ckpt_path, map_location=device)
     state_name = "raw"
     if isinstance(ckpt, dict):
         use_ema = bool(CONFIG.get("infer_use_ema", False))
@@ -235,7 +247,7 @@ def load_model(ckpt_path: str, device: torch.device):
         state = {k.replace("_orig_mod.", ""): v for k, v in state.items()}
     model.load_state_dict(state)
     model.eval()
-    print(f"[infer] loaded weights from {state_name}")
+    print(f"[infer] loaded weights from {state_name}, conditioning_mode={conditioning_mode}")
     return model
 
 

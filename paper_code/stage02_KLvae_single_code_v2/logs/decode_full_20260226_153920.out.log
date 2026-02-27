@@ -1,0 +1,8 @@
+[Info] Config: E:\chendou\paper_code\stage02_KLvae_single_code_v2\config\train_config copy.yaml
+[Info] Checkpoint: E:\chendou\paper_code\stage02_KLvae_single_code_v2\experiments\exp04_cube_structure_v1\ckpt_epoch_11.pt
+[Info] Device: cuda
+[Info] Mode: decode
+[Info] Raw dir: D:\多尺度岩心数据集\LDM_Data\Raw_NPY\w192_s64
+[Info] Latent dir: D:\多尺度岩心数据集\LDM_Data\Latent_NPY\w192_s64
+[Info] Recon dir: D:\多尺度岩心数据集\LDM_Data\KLVAE_NPY\w192_s64
+[Info] Decode output: probability volume in [0,1] (float32)

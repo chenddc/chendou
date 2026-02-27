@@ -412,13 +412,16 @@ def main():
     )
 
     # ------------------ 构建模型与优化组件 ------------------
+    conditioning_mode = str(CONFIG.get("conditioning_mode", "additive")).lower().strip()
     model = ConditionalLatentUNet(
         in_channels=_resolve_in_channels(),
         out_channels=CONFIG["out_channels"],
         base_channels=CONFIG["base_channels"],
         channel_mults=CONFIG["channel_mults"],
         use_attention=CONFIG["use_attention"],
+        conditioning_mode=conditioning_mode,
     ).to(device)
+    print(f"[model] conditioning_mode={conditioning_mode}")
 
     ema = EMA(model, decay=float(CONFIG.get("ema_decay", 0.9999))).to(device)
     optimizer = AdamW(model.parameters(), lr=CONFIG["lr"])
@@ -434,6 +437,15 @@ def main():
         if latest:
             print(f"🔄 Loading checkpoint: {latest}")
             ckpt = _safe_torch_load(latest, map_location=device)
+            if isinstance(ckpt, dict):
+                ckpt_mode = str(ckpt.get("conditioning_mode", "additive")).lower().strip()
+                if ckpt_mode != conditioning_mode:
+                    raise RuntimeError(
+                        "Checkpoint conditioning_mode mismatch: "
+                        f"ckpt={ckpt_mode}, config={conditioning_mode}. "
+                        "Set CONFIG['resume']=False for new architecture runs, "
+                        "or keep the same conditioning_mode."
+                    )
             model.load_state_dict(ckpt["model_state_dict"])
             if "ema_state_dict" in ckpt:
                 ema.load_state_dict(ckpt["ema_state_dict"])
@@ -779,6 +791,7 @@ def main():
                 "ema_state_dict": ema.state_dict(),
                 "optimizer_state_dict": optimizer.state_dict(),
                 "scheduler_state_dict": scheduler.state_dict(),
+                "conditioning_mode": conditioning_mode,
             }
             torch.save(ckpt, os.path.join(model_dir, f"unet_epoch_{epoch+1}.pth"))
             torch.save(ckpt, os.path.join(model_dir, "unet_latest.pth"))

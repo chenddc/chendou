@@ -1,0 +1,40 @@
+{
+  "pred_latent_path": "E:\\chendou\\paper_code\\stage07_latent_ldm_code\\generated_latent.npy",
+  "gt_latent_path": "D:\\多尺度岩心数据集\\LDM_Data\\Latent_NPY\\w192_s64\\6-6-21_Global_Consistency_z1024_y512_x448.npy",
+  "gt_voxel_path": "D:\\多尺度岩心数据集\\LDM_Data\\Raw_NPY\\w192_s64\\6-6-21_Global_Consistency_z1024_y512_x448.npy",
+  "gt_phi_path": "D:\\多尺度岩心数据集\\LDM_Data\\Phi_Maps_NPY\\w192_s64\\6-6-21_Global_Consistency_z1024_y512_x448.npy",
+  "pred_shape": [
+    4,
+    24,
+    24,
+    24
+  ],
+  "pred_min": -5.671815872192383,
+  "pred_max": 5.671396255493164,
+  "pred_mean": 0.007245708256959915,
+  "pred_std": 1.823663353919983,
+  "latent_mae": 1.5267449617385864,
+  "latent_mse": 3.7335736751556396,
+  "latent_rmse": 1.9322457313537598,
+  "latent_eval_shape": [
+    4,
+    24,
+    24,
+    24
+  ],
+  "voxel_dice": 0.7814739463969882,
+  "voxel_iou": 0.641327236365836,
+  "voxel_precision": 0.9709202242450421,
+  "voxel_recall": 0.6538872484760391,
+  "porosity_pred": 0.6523262306495949,
+  "porosity_gt": 0.9686023570873119,
+  "porosity_abs_err": 0.31627612643771696,
+  "bin_phi_mae": 0.3162761330604553,
+  "bin_phi_mse": 0.1081790030002594,
+  "bin_phi_rmse": 0.32890576124191284,
+  "bin_phi_corr": 0.13409589403725902,
+  "prob_phi_mae": 0.3216298818588257,
+  "prob_phi_mse": 0.11109905689954758,
+  "prob_phi_rmse": 0.33331525325775146,
+  "prob_phi_corr": 0.13687051881152634
+}
