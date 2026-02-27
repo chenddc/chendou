@@ -1,0 +1,32 @@
+{
+  "input": "E:\\chendou\\paper_code\\stage07_latent_ldm_code\\eval_multitoken_phi_v5_e20\\phi_cells.json",
+  "output_image": "E:\\chendou\\paper_code\\stage07_latent_ldm_code\\eval_multitoken_phi_v5_e20\\porosity_hist_prob_from_json.png",
+  "real_field": "gt_porosity",
+  "synthetic_field": "pred_porosity_prob",
+  "pred_kind": "prob",
+  "bins": 24,
+  "xrange": [
+    0.0,
+    0.6
+  ],
+  "real_stats": {
+    "n": 27,
+    "mean": 0.5021687260380497,
+    "std": 0.25711988750590214,
+    "min": 0.12055587768554688,
+    "max": 0.9951553344726562
+  },
+  "synthetic_stats": {
+    "n": 27,
+    "mean": 0.3629544961645647,
+    "std": 0.3015671754995335,
+    "min": 0.000199049711227417,
+    "max": 0.9959093928337097
+  },
+  "pair_metrics": {
+    "mae": 0.4765089651638711,
+    "rmse": 0.5577920819677974,
+    "bias_mean": -0.13921422987348503,
+    "corr": -0.8685832229443798
+  }
+}

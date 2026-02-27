@@ -45,7 +45,7 @@ CONFIG = {
 
     # 上下文与遍历策略
     "context_mode": "causal",  # causal | wavefront | full
-    "order": "ijk",
+    "order": "jik",
     "train_random_order": True,
     "train_random_direction": True,
     "train_direction": "+++",
@@ -130,14 +130,14 @@ CONFIG = {
     "eval_use_ema": False,
 
     # ------------------ 推理配置 ------------------
-    "ddim_steps": 300,
+    "ddim_steps": 200,
     "seed": 6666,
-    "infer_random_order": True,
-    "infer_random_direction": True,
+    "infer_random_order": False,
+    "infer_random_direction": False,
     "infer_direction": "+++",
     "infer_max_patch_batch": 16,
-    "infer_use_ema": True,
-    "ckpt_path": r"E:\chendou\paper_code\stage07_latent_ldm_code\exp_results\stage07_patch_ldm_v6\models\unet_epoch_30.pth",
+    "infer_use_ema": False,
+    "ckpt_path": r"E:\chendou\paper_code\stage07_latent_ldm_code\exp_results\stage07_patch_ldm_v4\models\unet_epoch_24.pth",
     "phi_map_path": r"D:\多尺度岩心数据集\LDM_Data\Phi_Maps_NPY\w192_s64\6-6-22_Global_Consistency_z3008_y128_x384.npy",
     "output_latent_path": "generated_latent.npy",
     "output_unscaled": True,

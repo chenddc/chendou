@@ -82,7 +82,7 @@ def _direction_str(direction: Direction3D) -> str:
 
 
 def _select_infer_order_and_direction(seed) -> Tuple[str, Direction3D]:
-    order = _normalize_order(CONFIG.get("order", "ijk"))
+    order = _normalize_order(CONFIG.get("order", "jik"))
     direction = _normalize_direction(CONFIG.get("infer_direction", "+++"))
 
     random_order = bool(CONFIG.get("infer_random_order", False))
