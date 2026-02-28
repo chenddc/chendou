@@ -44,7 +44,7 @@ CONFIG = {
     "use_global_phi_channel": True,
 
     # 上下文与遍历策略
-    "context_mode": "wavefront",  # causal | wavefront | full
+    "context_mode": "causal",  # causal | wavefront | full
     "order": "ijk",
     "train_random_order": True,
     "train_random_direction": True,
@@ -104,6 +104,21 @@ CONFIG = {
     "phi_proxy_ridge": 1e-4,
     "phi_proxy_use_phi_t_filter": True,
     "phi_proxy_use_low_noise_snr_weight": True,
+    # Train/infer alignment improvements
+    "use_multi_target_supervision": True,
+    "multi_target_ratio_min": 0.10,
+    "multi_target_ratio_max": 0.30,
+    "multi_target_include_center": True,
+    "use_context_mixing": True,
+    "context_mix_start_step": 0,
+    "context_mix_end_step": 15000,
+    "context_mix_prob_start": 0.00,
+    "context_mix_prob_end": 0.25,
+    "use_short_rollout": True,
+    "short_rollout_steps": 1,
+    "short_rollout_stride": 200,
+    "short_rollout_weight": 0.15,
+    "short_rollout_detach_state": True,
     "grad_clip_norm": 1.0,
     "boundary_band_width": 1,
     "boundary_band_weight": 4.0,
@@ -138,7 +153,12 @@ CONFIG = {
     "infer_direction": "+++",
     "infer_max_patch_batch": 16,
     "infer_use_ema": True,
-    "ckpt_path": r"E:\chendou\paper_code\stage07_latent_ldm_code\exp_results\stage07_patch_ldm_v7.2_dualadagn\models\unet_epoch_20.pth",
+    # optional second-stage refinement over all patches
+    "infer_refine_passes": 1,
+    "infer_refine_steps": 50,   # <=0 means fallback to ddim_steps
+    "infer_refine_order": "reverse",  # forward | reverse | random
+    "infer_refine_seed_offset": 1000000,
+    "ckpt_path": r"E:\chendou\paper_code\stage07_latent_ldm_code\exp_results\stage07_patch_ldm_v7.3_dualadagn\models\unet_epoch_17.pth",
     "phi_map_path": r"D:\多尺度岩心数据集\LDM_Data\Phi_Maps_NPY\w192_s64\6-6-21_Global_Consistency_z1024_y512_x448.npy",
     "output_latent_path": "generated_latent.npy",
     "output_unscaled": True,

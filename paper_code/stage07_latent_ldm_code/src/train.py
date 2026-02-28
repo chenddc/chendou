@@ -257,6 +257,100 @@ def _low_noise_snr_weights(ab_t_scalar: torch.Tensor, gamma: float) -> torch.Ten
     return torch.clamp(snr / g, max=1.0)
 
 
+def _linear_schedule(step: int, start: int, end: int, v_start: float, v_end: float) -> float:
+    """Piecewise-linear schedule helper."""
+    s = int(step)
+    a = int(start)
+    b = int(end)
+    if b <= a:
+        return float(v_end)
+    if s <= a:
+        return float(v_start)
+    if s >= b:
+        return float(v_end)
+    t = float(s - a) / float(b - a)
+    return float(v_start + (v_end - v_start) * t)
+
+
+def _voxel_to_patch_mask(mask_voxel: torch.Tensor, patch_size: int) -> torch.Tensor:
+    """
+    Convert voxel-level mask (B,1,D,H,W) to patch-level mask (B,1,gD,gH,gW).
+    """
+    B, _, D, H, W = mask_voxel.shape
+    p = int(patch_size)
+    if D % p != 0 or H % p != 0 or W % p != 0:
+        raise ValueError(f"Mask shape {(D, H, W)} is not divisible by patch_size={p}")
+    gD, gH, gW = D // p, H // p, W // p
+    return mask_voxel.view(B, 1, gD, p, gH, p, gW, p).mean(dim=(3, 5, 7))
+
+
+def _patch_to_voxel_mask(mask_patch: torch.Tensor, patch_size: int) -> torch.Tensor:
+    """
+    Convert patch-level mask (B,1,gD,gH,gW) to voxel-level mask (B,1,D,H,W).
+    """
+    p = int(patch_size)
+    out = mask_patch.repeat_interleave(p, dim=2)
+    out = out.repeat_interleave(p, dim=3)
+    out = out.repeat_interleave(p, dim=4)
+    return out
+
+
+def _sample_multi_target_mask(
+    known_mask_voxel: torch.Tensor,
+    base_target_mask_voxel: torch.Tensor,
+    patch_size: int,
+    ratio_min: float,
+    ratio_max: float,
+    include_base_target: bool = True,
+) -> torch.Tensor:
+    """
+    Build dynamic multi-target supervision mask from unknown patches.
+    """
+    device = known_mask_voxel.device
+    known_patch = _voxel_to_patch_mask(known_mask_voxel, patch_size)[:, 0] > 0.5
+    unknown_patch = ~known_patch
+    base_target_patch = _voxel_to_patch_mask(base_target_mask_voxel, patch_size)[:, 0] > 0.5
+
+    B, gD, gH, gW = unknown_patch.shape
+    sel_patch = torch.zeros((B, gD, gH, gW), device=device, dtype=torch.bool)
+
+    r0 = float(np.clip(ratio_min, 0.0, 1.0))
+    r1 = float(np.clip(ratio_max, 0.0, 1.0))
+    if r1 < r0:
+        r0, r1 = r1, r0
+
+    for b in range(B):
+        coords = torch.nonzero(unknown_patch[b], as_tuple=False)
+        n = int(coords.shape[0])
+        if n > 0:
+            ratio = float(np.random.uniform(r0, r1))
+            k = int(round(ratio * n))
+            k = max(1, min(n, k))
+            perm = torch.randperm(n, device=device)[:k]
+            chosen = coords[perm]
+            sel_patch[b, chosen[:, 0], chosen[:, 1], chosen[:, 2]] = True
+        if include_base_target:
+            sel_patch[b] |= base_target_patch[b]
+
+    sel_voxel = _patch_to_voxel_mask(sel_patch[:, None].to(dtype=known_mask_voxel.dtype), patch_size)
+    return sel_voxel
+
+
+def _sample_context_replace_mask(
+    known_mask_voxel: torch.Tensor,
+    patch_size: int,
+    replace_prob: float,
+) -> torch.Tensor:
+    """
+    Sample patch-level replacement mask only within known context.
+    """
+    p = float(np.clip(replace_prob, 0.0, 1.0))
+    known_patch = _voxel_to_patch_mask(known_mask_voxel, patch_size) > 0.5
+    rand = torch.rand_like(known_patch.to(torch.float32))
+    replace_patch = known_patch & (rand < p)
+    return _patch_to_voxel_mask(replace_patch.to(dtype=known_mask_voxel.dtype), patch_size)
+
+
 def run_eval_step(model, diffusion, device, step, exp_dir):
     eval_every = int(CONFIG.get("eval_every_steps", 0))
     if eval_every <= 0:
@@ -490,6 +584,21 @@ def main():
     window_size = int(CONFIG.get("window_size", 3))
     center_start = (window_size // 2) * patch_size
     center_end = center_start + patch_size
+    # Training/prediction alignment controls
+    use_multi_target_supervision = bool(CONFIG.get("use_multi_target_supervision", False))
+    multi_target_ratio_min = float(CONFIG.get("multi_target_ratio_min", 0.2))
+    multi_target_ratio_max = float(CONFIG.get("multi_target_ratio_max", 0.8))
+    multi_target_include_center = bool(CONFIG.get("multi_target_include_center", True))
+    use_context_mixing = bool(CONFIG.get("use_context_mixing", False))
+    context_mix_start_step = int(CONFIG.get("context_mix_start_step", 0))
+    context_mix_end_step = int(CONFIG.get("context_mix_end_step", 0))
+    context_mix_prob_start = float(CONFIG.get("context_mix_prob_start", 0.0))
+    context_mix_prob_end = float(CONFIG.get("context_mix_prob_end", 0.0))
+    use_short_rollout = bool(CONFIG.get("use_short_rollout", False))
+    short_rollout_steps = int(CONFIG.get("short_rollout_steps", 1))
+    short_rollout_stride = int(CONFIG.get("short_rollout_stride", 1))
+    short_rollout_weight = float(CONFIG.get("short_rollout_weight", 0.0))
+    short_rollout_detach_state = bool(CONFIG.get("short_rollout_detach_state", True))
 
     # phi 辅助损失只在低噪声时间步段启用（可通过 ratio 控制）
     # 直观上：低噪声步的 x0 估计更可信，更适合做 phi 一致性约束。
@@ -543,13 +652,34 @@ def main():
             x0 = batch["GT"].to(device, non_blocking=True)           # (B,C,D,H,W)
             cond = batch["Condition"].to(device, non_blocking=True)  # (B,C,D,H,W)
             mask = batch["Mask"].to(device, non_blocking=True)       # (B,1,D,H,W)
-            tmask = batch["TargetMask"].to(device, non_blocking=True) # (B,1,D,H,W)
+            base_tmask = batch["TargetMask"].to(device, non_blocking=True) # (B,1,D,H,W)
             phi = batch["Phi"].to(device, non_blocking=True)         # (B,1,D,H,W)
             por = batch["Porosity"].to(device, non_blocking=True)    # (B,1)
+
+            if use_multi_target_supervision:
+                tmask = _sample_multi_target_mask(
+                    known_mask_voxel=mask,
+                    base_target_mask_voxel=base_tmask,
+                    patch_size=patch_size,
+                    ratio_min=multi_target_ratio_min,
+                    ratio_max=multi_target_ratio_max,
+                    include_base_target=multi_target_include_center,
+                )
+            else:
+                tmask = base_tmask
 
             B = x0.shape[0]
             # 扩散时间步按样本独立随机采样
             t = torch.randint(0, CONFIG["timesteps"], (B,), device=device).long()
+            context_mix_prob = 0.0
+            if use_context_mixing:
+                context_mix_prob = _linear_schedule(
+                    step=global_step,
+                    start=context_mix_start_step,
+                    end=context_mix_end_step,
+                    v_start=context_mix_prob_start,
+                    v_end=context_mix_prob_end,
+                )
 
             with autocast("cuda" if device.type == "cuda" else "cpu"):
                 # q(x_t | x0): 将 x0 加噪到时间步 t
@@ -562,10 +692,29 @@ def main():
 
                 # 已知上下文区域强制与 cond 保持一致（使用同一份 noise 保证统计一致）
                 known_xt = sqrt_ab * cond + sqrt_om * noise
-                x_t = x_t * (1.0 - mask) + known_xt * mask
+                x_t_clean_ctx = x_t * (1.0 - mask) + known_xt * mask
+                cond_in = cond
+                x_t_in = x_t_clean_ctx
+
+                if use_context_mixing and context_mix_prob > 1e-6:
+                    # Fast path: skip teacher forward when no known patch is selected for replacement.
+                    replace_mask = _sample_context_replace_mask(
+                        known_mask_voxel=mask,
+                        patch_size=patch_size,
+                        replace_prob=context_mix_prob,
+                    )
+                    if bool((replace_mask > 0.5).any().item()):
+                        with torch.no_grad():
+                            model_in_teacher = torch.cat([x_t_clean_ctx, cond, mask, phi], dim=1)
+                            eps_teacher = model(model_in_teacher, t, por)
+                            pred_x0_teacher = (x_t_clean_ctx - sqrt_om * eps_teacher) / (sqrt_ab + 1e-8)
+                            pred_x0_teacher = torch.clamp(pred_x0_teacher, -safe_thresh, safe_thresh)
+                        cond_in = cond * (1.0 - replace_mask) + pred_x0_teacher.detach() * replace_mask
+                        known_xt_mixed = sqrt_ab * cond_in + sqrt_om * noise
+                        x_t_in = x_t * (1.0 - mask) + known_xt_mixed * mask
 
                 # 模型输入由 [当前噪声态, 条件 latent, 上下文掩码, phi 体条件] 组成
-                model_in = torch.cat([x_t, cond, mask, phi], dim=1)
+                model_in = torch.cat([x_t_in, cond_in, mask, phi], dim=1)
                 eps_pred = model(model_in, t, por)
 
                 # ------------------ 主损失 1：噪声预测损失（仅中心目标 patch） ------------------
@@ -597,7 +746,7 @@ def main():
                 loss_diff = (raw * weight_b).sum() / weight_b.sum().clamp_min(1.0)
 
                 # ------------------ 主损失 2：x0 重建损失（仅中心目标 patch） ------------------
-                pred_x0 = (x_t - sqrt_om * eps_pred) / (sqrt_ab + 1e-8)
+                pred_x0 = (x_t_in - sqrt_om * eps_pred) / (sqrt_ab + 1e-8)
                 pred_x0 = torch.clamp(pred_x0, -safe_thresh, safe_thresh)
                 x0_raw = torch.abs(pred_x0 - x0)
                 loss_x0 = (x0_raw * weight_b).sum() / weight_b.sum().clamp_min(1.0)
@@ -706,12 +855,67 @@ def main():
                     loss_phi_proxy = torch.zeros((), device=device, dtype=loss_x0.dtype)
 
                 # 总损失 = 主损失 + 各辅助项（由权重控制）
+                loss_rollout = torch.zeros((), device=device, dtype=loss_x0.dtype)
+                if use_short_rollout and short_rollout_weight > 0.0 and short_rollout_steps > 0:
+                    rollout_acc = torch.zeros((), device=device, dtype=loss_x0.dtype)
+                    rollout_cnt = 0
+                    t_roll = t
+                    x_roll = x_t_in.detach() if short_rollout_detach_state else x_t_in
+                    cond_roll = cond_in.detach() if short_rollout_detach_state else cond_in
+                    eps_roll_curr = eps_pred.detach()
+                    step_stride = max(1, short_rollout_stride)
+                    for _ in range(short_rollout_steps):
+                        t_prev = torch.clamp(t_roll - step_stride, min=0)
+                        if bool((t_prev == t_roll).all().item()):
+                            break
+
+                        ab_curr = diffusion.alphas_cumprod[t_roll].view(-1, 1, 1, 1, 1)
+                        ab_prev = diffusion.alphas_cumprod[t_prev].view(-1, 1, 1, 1, 1)
+                        sqrt_ab_curr = torch.sqrt(ab_curr)
+                        sqrt_om_curr = torch.sqrt(1.0 - ab_curr)
+                        sqrt_ab_prev = torch.sqrt(ab_prev)
+                        sqrt_om_prev = torch.sqrt(1.0 - ab_prev)
+
+                        pred_x0_curr = (x_roll - sqrt_om_curr * eps_roll_curr) / (sqrt_ab_curr + 1e-8)
+                        pred_x0_curr = torch.clamp(pred_x0_curr, -safe_thresh, safe_thresh)
+                        x_prev = sqrt_ab_prev * pred_x0_curr + sqrt_om_prev * eps_roll_curr
+                        known_prev = sqrt_ab_prev * cond_roll + sqrt_om_prev * noise
+                        x_prev = x_prev * (1.0 - mask) + known_prev * mask
+
+                        model_in_roll = torch.cat([x_prev, cond_roll, mask, phi], dim=1)
+                        eps_roll = model(model_in_roll, t_prev, por)
+
+                        if loss_type == "mse":
+                            raw_roll = (eps_roll - noise) ** 2
+                        else:
+                            raw_roll = torch.abs(eps_roll - noise)
+                        if use_min_snr:
+                            snr_roll = ab_prev / (1.0 - ab_prev)
+                            w_roll = torch.minimum(snr_roll, torch.tensor(gamma, device=device)) / snr_roll
+                            raw_roll = raw_roll * w_roll
+                        loss_roll_diff = (raw_roll * weight_b).sum() / weight_b.sum().clamp_min(1.0)
+
+                        pred_x0_roll = (x_prev - sqrt_om_prev * eps_roll) / (sqrt_ab_prev + 1e-8)
+                        pred_x0_roll = torch.clamp(pred_x0_roll, -safe_thresh, safe_thresh)
+                        loss_roll_x0 = (torch.abs(pred_x0_roll - x0) * weight_b).sum() / weight_b.sum().clamp_min(1.0)
+
+                        rollout_acc = rollout_acc + (loss_roll_diff + x0_w * loss_roll_x0)
+                        rollout_cnt += 1
+
+                        t_roll = t_prev
+                        x_roll = x_prev.detach() if short_rollout_detach_state else x_prev
+                        eps_roll_curr = eps_roll.detach()
+
+                    if rollout_cnt > 0:
+                        loss_rollout = rollout_acc / float(rollout_cnt)
+
                 loss = (
                     loss_diff
                     + x0_w * loss_x0
                     + target_stats_weight * loss_stats
                     + phi_consistency_weight * loss_phi
                     + phi_proxy_weight * loss_phi_proxy
+                    + short_rollout_weight * loss_rollout
                 )
 
             # ------------------ 反向传播与参数更新 ------------------
@@ -728,12 +932,16 @@ def main():
             ema.update(model)
 
             postfix = {"loss": f"{loss.item():.4f}", "diff": f"{loss_diff.item():.4f}"}
+            if use_context_mixing:
+                postfix["mix"] = f"{context_mix_prob:.2f}"
             if use_target_stats_loss and target_stats_weight > 0.0:
                 postfix["stats"] = f"{loss_stats.item():.4f}"
             if use_phi_consistency_loss and phi_consistency_weight > 0.0:
                 postfix["phi"] = f"{loss_phi.item():.4f}"
             if use_phi_proxy_loss and phi_proxy_weight > 0.0:
                 postfix["phi_proxy"] = f"{loss_phi_proxy.item():.4f}"
+            if use_short_rollout and short_rollout_weight > 0.0:
+                postfix["roll"] = f"{loss_rollout.item():.4f}"
             pbar.set_postfix(postfix)
 
             # ------------------ 日志记录 ------------------

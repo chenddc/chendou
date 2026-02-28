@@ -370,7 +370,48 @@ def _build_generation_batches(
     return batches
 
 
-def generate_volume(phi_map: np.ndarray, model, diffusion, patch_size: int, window_size: int, steps: int, seed: int):
+def _chunk_coords(coords: Sequence[Coord3D], max_patch_batch: int) -> List[List[Coord3D]]:
+    max_patch_batch = max(1, int(max_patch_batch))
+    return [list(coords[i:i + max_patch_batch]) for i in range(0, len(coords), max_patch_batch)]
+
+
+def _build_refine_coord_sequence(
+    gD: int,
+    gH: int,
+    gW: int,
+    order: str,
+    direction: Direction3D,
+    refine_order: str,
+    seed,
+    pass_index: int,
+) -> List[Coord3D]:
+    coords: List[Coord3D] = [(i, j, k) for i in range(gD) for j in range(gH) for k in range(gW)]
+    mode = str(refine_order).lower().strip()
+    if mode == "random":
+        rng_seed = None if seed is None else int(seed) + 7919 * int(pass_index + 1)
+        rng = random.Random(rng_seed)
+        rng.shuffle(coords)
+        return coords
+
+    coords.sort(key=lambda c: _coord_key(c, "causal", order, direction))
+    if mode == "reverse":
+        coords.reverse()
+    return coords
+
+
+def generate_volume(
+    phi_map: np.ndarray,
+    model,
+    diffusion,
+    patch_size: int,
+    window_size: int,
+    steps: int,
+    seed: int,
+    refine_passes: int = 0,
+    refine_steps: int = 0,
+    refine_order: str = "forward",
+    refine_seed_offset: int = 1000000,
+):
     device = next(model.parameters()).device
     C = CONFIG["out_channels"]
 
@@ -517,6 +558,129 @@ def generate_volume(phi_map: np.ndarray, model, diffusion, patch_size: int, wind
         pbar.update(len(coord_batch))
 
     pbar.close()
+
+    refine_passes = max(0, int(refine_passes))
+    refine_steps = int(refine_steps)
+    if refine_steps <= 0:
+        refine_steps = int(steps)
+    if refine_passes > 0:
+        print(
+            f"[infer] refinement enabled: passes={refine_passes}, steps={refine_steps}, "
+            f"order={str(refine_order).lower().strip()}"
+        )
+        for pass_idx in range(refine_passes):
+            coord_seq = _build_refine_coord_sequence(
+                gD=gD,
+                gH=gH,
+                gW=gW,
+                order=order,
+                direction=direction,
+                refine_order=refine_order,
+                seed=seed,
+                pass_index=pass_idx,
+            )
+            refine_batches = _chunk_coords(coord_seq, max_patch_batch)
+            pbar_refine = tqdm(total=total_patches, desc=f"RefinePass {pass_idx + 1}/{refine_passes}")
+            refine_counter = 0
+            for coord_batch in refine_batches:
+                z_pad = _pad_with_mode(
+                    z_full,
+                    ((0, 0), (pad_p, pad_p), (pad_p, pad_p), (pad_p, pad_p)),
+                    pad_mode,
+                )
+
+                cond_batch = []
+                mask_batch = []
+                phi_batch = []
+                por_batch = []
+
+                for (i, j, k) in coord_batch:
+                    ci, cj, ck = i + r, j + r, k + r
+                    wi0, wi1 = ci - r, ci + r + 1
+                    wj0, wj1 = cj - r, cj + r + 1
+                    wk0, wk1 = ck - r, ck + r + 1
+
+                    phi_win = phi_pad[wi0:wi1, wj0:wj1, wk0:wk1]
+
+                    zi0, zi1 = wi0 * patch_size, wi1 * patch_size
+                    zj0, zj1 = wj0 * patch_size, wj1 * patch_size
+                    zk0, zk1 = wk0 * patch_size, wk1 * patch_size
+                    z_win = z_pad[:, zi0:zi1, zj0:zj1, zk0:zk1]
+
+                    # refinement: use all valid neighbors in the window as known context
+                    mask_patch = np.zeros((w, w, w), dtype=np.float32)
+                    for di in range(w):
+                        for dj in range(w):
+                            for dk in range(w):
+                                gi = i - r + di
+                                gj = j - r + dj
+                                gk = k - r + dk
+                                if gi < 0 or gj < 0 or gk < 0 or gi >= gD or gj >= gH or gk >= gW:
+                                    continue
+                                if gi == i and gj == j and gk == k:
+                                    continue
+                                mask_patch[di, dj, dk] = 1.0
+
+                    mask = _repeat_phi(mask_patch, patch_size)[None, ...]
+                    cond = z_win * mask
+                    local_phi_vol = _repeat_phi(phi_win, patch_size)
+                    if _phi_channels() >= 2:
+                        global_phi_patch = np.full_like(phi_win, global_phi_val, dtype=np.float32)
+                        global_phi_vol = _repeat_phi(global_phi_patch, patch_size)
+                        phi_vol = np.stack([local_phi_vol, global_phi_vol], axis=0)
+                    else:
+                        phi_vol = local_phi_vol[None, ...]
+
+                    por_mode = str(CONFIG.get("porosity_mode", "local")).lower()
+                    local_phi_val = float(phi_map[i, j, k])
+                    if por_mode == "global":
+                        porosity = global_phi_val
+                    elif por_mode in ("mix", "local_global_mix"):
+                        a = float(np.clip(CONFIG.get("porosity_mix_alpha", 0.7), 0.0, 1.0))
+                        porosity = a * local_phi_val + (1.0 - a) * global_phi_val
+                    else:
+                        porosity = local_phi_val
+
+                    cond_batch.append(cond)
+                    mask_batch.append(mask)
+                    phi_batch.append(phi_vol)
+                    por_batch.append(porosity)
+
+                cond_t = torch.from_numpy(np.stack(cond_batch, axis=0)).to(device)
+                mask_t = torch.from_numpy(np.stack(mask_batch, axis=0)).to(device)
+                phi_t = torch.from_numpy(np.stack(phi_batch, axis=0)).to(device)
+                por_t = torch.from_numpy(np.array(por_batch, dtype=np.float32)[:, None]).to(device)
+
+                if seed is None:
+                    batch_seed = None
+                else:
+                    pass_base_seed = int(seed) + int(refine_seed_offset) * int(pass_idx + 1)
+                    batch_seed = [pass_base_seed + refine_counter + bi for bi in range(len(coord_batch))]
+
+                x = ddim_sample(
+                    model=model,
+                    cond=cond_t,
+                    mask=mask_t,
+                    phi=phi_t,
+                    porosity=por_t,
+                    diffusion=diffusion,
+                    steps=refine_steps,
+                    seed=batch_seed,
+                    safe_thresh=CONFIG["safe_threshold"],
+                )
+                x_np = x.detach().cpu().float().numpy()
+
+                c0 = r * patch_size
+                c1 = c0 + patch_size
+                for bi, (i, j, k) in enumerate(coord_batch):
+                    ti0, tj0, tk0 = i * patch_size, j * patch_size, k * patch_size
+                    ti1, tj1, tk1 = ti0 + patch_size, tj0 + patch_size, tk0 + patch_size
+                    z_full[:, ti0:ti1, tj0:tj1, tk0:tk1] = x_np[bi, :, c0:c1, c0:c1, c0:c1]
+
+                refine_counter += len(coord_batch)
+                pbar_refine.update(len(coord_batch))
+            pbar_refine.close()
+
     return z_full
 
 
@@ -541,6 +705,10 @@ def main():
         window_size=CONFIG["window_size"],
         steps=CONFIG["ddim_steps"],
         seed=CONFIG["seed"],
+        refine_passes=CONFIG.get("infer_refine_passes", 0),
+        refine_steps=CONFIG.get("infer_refine_steps", 0),
+        refine_order=CONFIG.get("infer_refine_order", "forward"),
+        refine_seed_offset=CONFIG.get("infer_refine_seed_offset", 1000000),
     )
 
     # unscale before saving (so VAE decode uses correct range)
