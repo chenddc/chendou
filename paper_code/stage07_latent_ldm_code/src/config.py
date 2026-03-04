@@ -137,8 +137,9 @@ CONFIG = {
     "infer_direction": "+++",
     "infer_max_patch_batch": 16,
     "infer_use_ema": False,
-    "ckpt_path": r"E:\chendou\paper_code\stage07_latent_ldm_code\exp_results\stage07_patch_ldm_v4\models\unet_epoch_24.pth",
-    "phi_map_path": r"D:\多尺度岩心数据集\LDM_Data\Phi_Maps_NPY\w192_s64\6-6-22_Global_Consistency_z3008_y128_x384.npy",
+    "ckpt_path": r"E:\chendou\paper_code\stage07_latent_ldm_code\exp_results\stage07_patch_ldm_v4\models\unet_epoch_22.pth",
+    # "phi_map_path": r"D:\多尺度岩心数据集\LDM_Data\Phi_Maps_NPY\w192_s64\6-6-21_Global_Consistency_z7360_y128_x384.npy",
+    "phi_map_path": r"D:\多尺度岩心数据集\LDM_Data\Phi_Maps_NPY\w192_s64\6-6-22_Global_Consistency_z1728_y512_x512.npy",
     "output_latent_path": "generated_latent.npy",
     "output_unscaled": True,
 }
