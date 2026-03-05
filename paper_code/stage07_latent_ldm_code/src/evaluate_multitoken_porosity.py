@@ -4,7 +4,7 @@ import json
 import os
 import time
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -230,6 +230,130 @@ def _select_files(
     return sel
 
 
+def _parse_prefixes(prefix_text: str) -> List[str]:
+    if not prefix_text:
+        return []
+    out: List[str] = []
+    seen = set()
+    for part in str(prefix_text).split(","):
+        p = str(part).strip()
+        if not p:
+            continue
+        if p not in seen:
+            seen.add(p)
+            out.append(p)
+    return out
+
+
+def _interleave_groups(groups: List[List[str]]) -> List[str]:
+    if not groups:
+        return []
+    m = max(len(g) for g in groups)
+    out: List[str] = []
+    for i in range(m):
+        for g in groups:
+            if i < len(g):
+                out.append(g[i])
+    return out
+
+
+def _select_files_balanced_prefix(
+    all_files: List[str],
+    prefixes: List[str],
+    sample_mode: str,
+    offset: int,
+    num_samples: int,
+    sample_seed: int,
+    balance_per_prefix: int,
+) -> Tuple[List[str], Dict]:
+    if not prefixes:
+        raise ValueError("prefixes is empty for balanced selection")
+
+    groups: Dict[str, List[str]] = {p: [] for p in prefixes}
+    unmatched: List[str] = []
+    for fp in all_files:
+        name = Path(fp).stem
+        match = None
+        for p in prefixes:
+            if name.startswith(p):
+                match = p
+                break
+        if match is None:
+            unmatched.append(fp)
+            continue
+        groups[match].append(fp)
+
+    for p in prefixes:
+        if len(groups[p]) == 0:
+            raise ValueError(f"No files matched prefix '{p}' in balanced mode.")
+
+    if sample_mode == "random":
+        for i, p in enumerate(prefixes):
+            rng_i = np.random.default_rng(int(sample_seed) + i * 10007 + 97)
+            perm = rng_i.permutation(len(groups[p])).tolist()
+            groups[p] = [groups[p][int(j)] for j in perm]
+
+    offset_i = max(0, int(offset))
+    avail_after_offset = {p: max(0, len(groups[p]) - offset_i) for p in prefixes}
+    if any(v <= 0 for v in avail_after_offset.values()):
+        raise ValueError(
+            "Balanced selection failed: at least one prefix has no remaining files after --offset. "
+            f"offset={offset_i}, avail={avail_after_offset}"
+        )
+
+    n_prefix = len(prefixes)
+    k_arg = int(balance_per_prefix)
+    n_total = int(num_samples)
+    if k_arg > 0:
+        k = k_arg
+        if n_total > 0 and n_total != k * n_prefix:
+            raise ValueError(
+                "In balanced mode, --num-samples must equal --balance-per-prefix * number_of_prefixes "
+                f"(got num_samples={n_total}, per_prefix={k}, prefixes={n_prefix})."
+            )
+    elif n_total > 0:
+        if n_total % n_prefix != 0:
+            raise ValueError(
+                "In strict balanced mode, --num-samples must be divisible by number_of_prefixes. "
+                f"got num_samples={n_total}, prefixes={n_prefix}."
+            )
+        k = n_total // n_prefix
+    else:
+        k = min(avail_after_offset.values())
+
+    if k <= 0:
+        raise ValueError(f"Invalid per-prefix sample count in balanced mode: {k}")
+
+    selected_groups: List[List[str]] = []
+    selected_counts: Dict[str, int] = {}
+    for p in prefixes:
+        if avail_after_offset[p] < k:
+            raise ValueError(
+                f"Balanced selection failed: prefix '{p}' has only {avail_after_offset[p]} files "
+                f"after offset, but requires {k}."
+            )
+        chunk = groups[p][offset_i : offset_i + k]
+        selected_groups.append(chunk)
+        selected_counts[p] = int(len(chunk))
+
+    selected = _interleave_groups(selected_groups)
+    if sample_mode == "random" and len(selected) > 1:
+        rng = np.random.default_rng(int(sample_seed) + 7919)
+        perm = rng.permutation(len(selected)).tolist()
+        selected = [selected[int(i)] for i in perm]
+
+    info = {
+        "selection_mode": "balanced_prefix",
+        "prefixes": list(prefixes),
+        "offset_per_prefix": int(offset_i),
+        "per_prefix_selected": int(k),
+        "selected_counts": selected_counts,
+        "num_unmatched_ignored": int(len(unmatched)),
+        "num_selected_total": int(len(selected)),
+    }
+    return selected, info
+
+
 def _summary_stats_from_rows(rows: List[Dict]) -> Dict:
     if not rows:
         return {}
@@ -254,6 +378,127 @@ def _summary_stats_from_rows(rows: List[Dict]) -> Dict:
     return out
 
 
+def _porosity_csv_keys() -> List[str]:
+    return [
+        "row_type",
+        "sample_index",
+        "sample_name",
+        "num_cells",
+        "gt_porosity_overall",
+        "pred_porosity_bin_overall",
+        "pred_porosity_prob_overall",
+        "bin_abs_err",
+        "bin_bias",
+        "prob_abs_err",
+        "prob_bias",
+    ]
+
+
+def _porosity_row_from_sample_summary(row: Dict) -> Dict:
+    num_cells = int(row.get("num_cells", 0))
+    gt = float(row.get("gt_mean", 0.0))
+    pred_bin = float(row.get("pred_bin_mean", 0.0))
+    pred_prob = float(row.get("pred_prob_mean", 0.0))
+    return {
+        "row_type": "sample",
+        "sample_index": int(row.get("sample_index", 0)),
+        "sample_name": str(row.get("sample_name", "")),
+        "num_cells": num_cells,
+        "gt_porosity_overall": gt,
+        "pred_porosity_bin_overall": pred_bin,
+        "pred_porosity_prob_overall": pred_prob,
+        "bin_abs_err": float(abs(pred_bin - gt)),
+        "bin_bias": float(pred_bin - gt),
+        "prob_abs_err": float(abs(pred_prob - gt)),
+        "prob_bias": float(pred_prob - gt),
+    }
+
+
+def _append_csv_rows(rows: List[Dict], out_csv: str, keys: List[str]):
+    if not rows:
+        return
+    write_header = (not os.path.exists(out_csv)) or os.path.getsize(out_csv) == 0
+    with open(out_csv, "a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=keys)
+        if write_header:
+            writer.writeheader()
+        for row in rows:
+            writer.writerow({k: row.get(k, "") for k in keys})
+
+
+def _build_porosity_analysis(per_sample_rows: List[Dict]) -> Dict:
+    per_sample = [_porosity_row_from_sample_summary(row) for row in per_sample_rows]
+    total_cells = int(sum(int(r.get("num_cells", 0)) for r in per_sample))
+
+    def _aggregate(rows: List[Dict], weighted: bool) -> Dict:
+        if not rows:
+            return {
+                "gt_porosity_overall": 0.0,
+                "pred_porosity_bin_overall": 0.0,
+                "pred_porosity_prob_overall": 0.0,
+                "bin_abs_err": 0.0,
+                "bin_bias": 0.0,
+                "prob_abs_err": 0.0,
+                "prob_bias": 0.0,
+            }
+
+        if weighted:
+            ws = np.array([float(max(0, int(r.get("num_cells", 0)))) for r in rows], dtype=np.float64)
+            if float(ws.sum()) <= 0.0:
+                ws = np.ones(len(rows), dtype=np.float64)
+            ws = ws / float(ws.sum())
+            gt = float(np.sum(np.array([r["gt_porosity_overall"] for r in rows], dtype=np.float64) * ws))
+            pred_bin = float(np.sum(np.array([r["pred_porosity_bin_overall"] for r in rows], dtype=np.float64) * ws))
+            pred_prob = float(np.sum(np.array([r["pred_porosity_prob_overall"] for r in rows], dtype=np.float64) * ws))
+        else:
+            gt = float(np.mean([r["gt_porosity_overall"] for r in rows]))
+            pred_bin = float(np.mean([r["pred_porosity_bin_overall"] for r in rows]))
+            pred_prob = float(np.mean([r["pred_porosity_prob_overall"] for r in rows]))
+
+        return {
+            "gt_porosity_overall": gt,
+            "pred_porosity_bin_overall": pred_bin,
+            "pred_porosity_prob_overall": pred_prob,
+            "bin_abs_err": float(abs(pred_bin - gt)),
+            "bin_bias": float(pred_bin - gt),
+            "prob_abs_err": float(abs(pred_prob - gt)),
+            "prob_bias": float(pred_prob - gt),
+        }
+
+    weighted_stats = _aggregate(per_sample, weighted=True)
+    unweighted_stats = _aggregate(per_sample, weighted=False)
+
+    csv_rows = list(per_sample)
+    csv_rows.append(
+        {
+            "row_type": "batch_weighted",
+            "sample_index": -1,
+            "sample_name": "__BATCH_WEIGHTED__",
+            "num_cells": int(total_cells),
+            **weighted_stats,
+        }
+    )
+    csv_rows.append(
+        {
+            "row_type": "batch_unweighted",
+            "sample_index": -1,
+            "sample_name": "__BATCH_UNWEIGHTED__",
+            "num_cells": int(total_cells),
+            **unweighted_stats,
+        }
+    )
+
+    return {
+        "csv_rows": csv_rows,
+        "summary": {
+            "num_samples": int(len(per_sample)),
+            "num_total_cells": int(total_cells),
+            "weighted_by_num_cells": weighted_stats,
+            "unweighted_over_samples": unweighted_stats,
+        },
+    }
+
+
 def _evaluate_one(
     sample_index: int,
     phi_map_path: str,
@@ -270,17 +515,20 @@ def _evaluate_one(
     basename = Path(phi_map_path).stem
 
     if bool(args.run_infer):
-        seed_i = int(args.seed) + int(sample_index) if args.seed is not None else None
-        _run_infer_once(
-            model=model,
-            diffusion=diffusion,
-            phi_map_path=phi_map_path,
-            pred_latent_path=pred_latent_path,
-            ddim_steps=int(args.ddim_steps),
-            seed=seed_i,
-            output_unscaled=bool(args.output_unscaled),
-            scale_factor=float(args.scale_factor),
-        )
+        if bool(args.infer_skip_existing) and os.path.exists(pred_latent_path):
+            print(f"[infer] skip existing latent: {pred_latent_path}")
+        else:
+            seed_i = int(args.seed) + int(sample_index) if args.seed is not None else None
+            _run_infer_once(
+                model=model,
+                diffusion=diffusion,
+                phi_map_path=phi_map_path,
+                pred_latent_path=pred_latent_path,
+                ddim_steps=int(args.ddim_steps),
+                seed=seed_i,
+                output_unscaled=bool(args.output_unscaled),
+                scale_factor=float(args.scale_factor),
+            )
 
     if not os.path.exists(pred_latent_path):
         raise FileNotFoundError(f"pred latent not found: {pred_latent_path}")
@@ -414,6 +662,11 @@ def main():
     )
 
     parser.add_argument("--run-infer", action="store_true", help="Run infer first to produce --pred-latent.")
+    parser.add_argument(
+        "--infer-skip-existing",
+        action="store_true",
+        help="If --run-infer: skip inference when target latent file already exists.",
+    )
     parser.add_argument("--ckpt", default=CONFIG.get("ckpt_path", ""))
     parser.add_argument("--ddim-steps", type=int, default=int(CONFIG.get("ddim_steps", 200)))
     parser.add_argument("--seed", type=int, default=int(CONFIG.get("seed", 6666)))
@@ -422,7 +675,29 @@ def main():
     parser.add_argument("--sample-seed", type=int, default=1234)
     parser.add_argument("--offset", type=int, default=0)
     parser.add_argument("--num-samples", type=int, default=0, help="0 means all selected samples.")
+    parser.add_argument(
+        "--balance-prefixes",
+        default="",
+        help=(
+            "Strict balanced sampling by filename prefixes, comma-separated. "
+            "Example: 6-6-21,6-6-22,6-6-24"
+        ),
+    )
+    parser.add_argument(
+        "--balance-per-prefix",
+        type=int,
+        default=0,
+        help=(
+            "In balanced mode, number of samples to select for each prefix. "
+            "0 means infer from --num-samples or min available."
+        ),
+    )
     parser.add_argument("--save-per-sample", action="store_true", help="In batch mode, save per-sample files.")
+    parser.add_argument(
+        "--append-overall-porosity",
+        action="store_true",
+        help="In batch mode, append one overall-porosity row after each sample is evaluated.",
+    )
     parser.add_argument(
         "--output-unscaled",
         action="store_true",
@@ -477,15 +752,44 @@ def main():
     vae = load_vae(vae_cfg, vae_ckpt, device)
 
     sample_specs = []
+    selection_info: Dict = {}
     if is_batch:
         all_phi = _collect_npy_files(phi_dir)
-        selected_phi = _select_files(
-            all_files=all_phi,
-            sample_mode=str(args.sample_mode),
-            offset=int(args.offset),
-            num_samples=int(args.num_samples),
-            sample_seed=int(args.sample_seed),
-        )
+        balance_prefixes = _parse_prefixes(args.balance_prefixes)
+        if balance_prefixes:
+            selected_phi, selection_info = _select_files_balanced_prefix(
+                all_files=all_phi,
+                prefixes=balance_prefixes,
+                sample_mode=str(args.sample_mode),
+                offset=int(args.offset),
+                num_samples=int(args.num_samples),
+                sample_seed=int(args.sample_seed),
+                balance_per_prefix=int(args.balance_per_prefix),
+            )
+            print(
+                "[select] balanced prefix mode "
+                f"prefixes={selection_info.get('prefixes')} "
+                f"per_prefix={selection_info.get('per_prefix_selected')} "
+                f"selected_total={selection_info.get('num_selected_total')}"
+            )
+            print(f"[select] counts={selection_info.get('selected_counts')}")
+            if int(selection_info.get("num_unmatched_ignored", 0)) > 0:
+                print(f"[select] unmatched files ignored={selection_info.get('num_unmatched_ignored')}")
+        else:
+            selected_phi = _select_files(
+                all_files=all_phi,
+                sample_mode=str(args.sample_mode),
+                offset=int(args.offset),
+                num_samples=int(args.num_samples),
+                sample_seed=int(args.sample_seed),
+            )
+            selection_info = {
+                "selection_mode": "default",
+                "offset": int(args.offset),
+                "num_samples_arg": int(args.num_samples),
+                "sample_mode": str(args.sample_mode),
+                "num_selected_total": int(len(selected_phi)),
+            }
         if not selected_phi:
             raise ValueError("No phi files selected in batch mode.")
         if bool(args.run_infer):
@@ -508,6 +812,13 @@ def main():
     all_rows: List[Dict] = []
     per_sample_rows: List[Dict] = []
     per_sample_details: List[Dict] = []
+    porosity_csv_keys = _porosity_csv_keys()
+    out_porosity_csv = os.path.join(out_dir, "overall_porosity.csv") if is_batch else ""
+    out_porosity_summary = os.path.join(out_dir, "overall_porosity_summary.json") if is_batch else ""
+
+    if is_batch and bool(args.append_overall_porosity):
+        # Initialize file with header, then append one row per finished sample.
+        _write_csv([], out_porosity_csv, keys=porosity_csv_keys)
 
     for i, (phi_path_i, pred_path_i) in enumerate(sample_specs):
         out_i = _evaluate_one(
@@ -529,6 +840,13 @@ def main():
         all_rows.extend(rows_i)
         per_sample_rows.append(summary_row_i)
         per_sample_details.append(detail_i)
+
+        if is_batch and bool(args.append_overall_porosity):
+            sample_porosity_row = _porosity_row_from_sample_summary(summary_row_i)
+            _append_csv_rows([sample_porosity_row], out_porosity_csv, porosity_csv_keys)
+            running_summary = _build_porosity_analysis(per_sample_rows)["summary"]
+            with open(out_porosity_summary, "w", encoding="utf-8") as f:
+                json.dump(running_summary, f, indent=2, ensure_ascii=False)
 
         if bool(args.save_per_sample) and is_batch:
             sample_dir = os.path.join(out_dir, "samples", summary_row_i["sample_name"])
@@ -559,6 +877,15 @@ def main():
             for r in per_sample_rows:
                 f.write(json.dumps(r, ensure_ascii=False) + "\n")
 
+        porosity_analysis = _build_porosity_analysis(per_sample_rows)
+        if bool(args.append_overall_porosity):
+            tail_rows = [r for r in porosity_analysis["csv_rows"] if str(r.get("row_type")) in ("batch_weighted", "batch_unweighted")]
+            _append_csv_rows(tail_rows, out_porosity_csv, porosity_csv_keys)
+        else:
+            _write_csv(porosity_analysis["csv_rows"], out_porosity_csv)
+        with open(out_porosity_summary, "w", encoding="utf-8") as f:
+            json.dump(porosity_analysis["summary"], f, indent=2, ensure_ascii=False)
+
         batch_summary = {
             "mode": "batch",
             "num_samples": int(len(per_sample_rows)),
@@ -578,6 +905,9 @@ def main():
             "sample_seed": int(args.sample_seed),
             "offset": int(args.offset),
             "num_samples_arg": int(args.num_samples),
+            "balance_prefixes": _parse_prefixes(args.balance_prefixes),
+            "balance_per_prefix": int(args.balance_per_prefix),
+            "selection_info": selection_info,
             "per_sample_stats": _summary_stats_from_rows(per_sample_rows),
             "cell_stats": _summary_stats_from_rows(all_rows),
         }
@@ -589,22 +919,29 @@ def main():
         print(f"  per-sample jsonl: {out_sample_jsonl}")
         print(f"  cell csv: {out_cells_csv}")
         print(f"  cell json: {out_cells_json}")
+        print(f"  overall porosity csv: {out_porosity_csv}")
+        print(f"  overall porosity summary: {out_porosity_summary}")
         print(f"  batch summary: {out_summary}")
     else:
         out_csv = os.path.join(out_dir, "phi_cells.csv")
         out_json = os.path.join(out_dir, "phi_cells.json")
         out_summary = os.path.join(out_dir, "summary.json")
+        out_porosity_summary = os.path.join(out_dir, "overall_porosity_summary.json")
 
         _write_csv(all_rows, out_csv)
         with open(out_json, "w", encoding="utf-8") as f:
             json.dump(all_rows, f, indent=2, ensure_ascii=False)
         with open(out_summary, "w", encoding="utf-8") as f:
             json.dump(per_sample_details[0], f, indent=2, ensure_ascii=False)
+        porosity_analysis = _build_porosity_analysis(per_sample_rows)
+        with open(out_porosity_summary, "w", encoding="utf-8") as f:
+            json.dump(porosity_analysis["summary"], f, indent=2, ensure_ascii=False)
 
         print("[done] multi-token porosity evaluation finished")
         print(f"  csv:     {out_csv}")
         print(f"  json:    {out_json}")
         print(f"  summary: {out_summary}")
+        print(f"  overall porosity summary: {out_porosity_summary}")
         print(f"  cells:   {per_sample_rows[0]['num_cells']}")
         print(f"  gt_mean: {per_sample_rows[0]['gt_mean']:.6f}")
         print(f"  pred_bin_mean:  {per_sample_rows[0]['pred_bin_mean']:.6f}")
